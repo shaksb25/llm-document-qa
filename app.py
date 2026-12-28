@@ -1,8 +1,9 @@
 import re
 
 import streamlit as st
-from openai import OpenAI
+from openai import APIError, OpenAI
 from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 
 MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
 CHUNK_SIZE = 1200
@@ -33,15 +34,12 @@ def split_into_chunks(text):
 
 def select_relevant_chunks(chunks, question):
     terms = set(re.findall(r"[a-zA-Z0-9]{3,}", question.lower()))
-    ranked = sorted(
-        enumerate(chunks),
-        key=lambda item: sum(
-            term in set(re.findall(r"[a-zA-Z0-9]{3,}", item[1].lower()))
-            for term in terms
-        ),
-        reverse=True,
-    )
-    return [chunk for _, chunk in ranked[:MAX_CONTEXT_CHUNKS]]
+    ranked = []
+    for index, chunk in enumerate(chunks):
+        chunk_terms = set(re.findall(r"[a-zA-Z0-9]{3,}", chunk.lower()))
+        ranked.append((len(terms & chunk_terms), index, chunk))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    return [chunk for _, _, chunk in ranked[:MAX_CONTEXT_CHUNKS]]
 
 
 st.set_page_config(page_title="Document Q&A", page_icon="📄")
@@ -52,6 +50,11 @@ st.info(
     "Do not upload sensitive or confidential files."
 )
 
+with st.sidebar:
+    st.header("Setup")
+    api_key = st.text_input("OpenAI API key", type="password")
+    st.caption("The key is kept in this app session and is not saved to a file.")
+
 uploaded_file = st.file_uploader("Choose a PDF or TXT file", type=["pdf", "txt"])
 if uploaded_file:
     if uploaded_file.size > MAX_FILE_SIZE_BYTES:
@@ -60,21 +63,21 @@ if uploaded_file:
 
     try:
         document_text = extract_text(uploaded_file)
-    except (ValueError, Exception) as error:
+    except (ValueError, PdfReadError, OSError) as error:
         st.error(f"Could not read this file: {error}")
         st.stop()
 
     st.success(f"Loaded {uploaded_file.name}")
     question = st.text_input("What would you like to know?")
     if question:
-        if not st.session_state.get("OPENAI_API_KEY"):
+        if not api_key:
             st.warning("Add your OpenAI API key in the sidebar to use the app.")
         else:
             try:
                 context = "\n\n---\n\n".join(
                     select_relevant_chunks(split_into_chunks(document_text), question)
                 )
-                client = OpenAI(api_key=st.session_state["OPENAI_API_KEY"])
+                client = OpenAI(api_key=api_key)
                 with st.spinner("Finding an answer..."):
                     response = client.chat.completions.create(
                         model="gpt-4o-mini",
@@ -96,13 +99,6 @@ if uploaded_file:
                         ],
                     )
                 st.subheader("Answer")
-                st.write(response.choices[0].message.content)
-            except Exception as error:
-                st.error(f"The answer could not be generated: {error}")
-
-with st.sidebar:
-    st.header("Setup")
-    api_key = st.text_input("OpenAI API key", type="password")
-    if api_key:
-        st.session_state["OPENAI_API_KEY"] = api_key
-    st.caption("The key is kept in this app session and is not saved to a file.")
+                st.write(response.choices[0].message.content or "No answer was returned.")
+            except APIError as error:
+                st.error(f"OpenAI could not generate an answer: {error}")
